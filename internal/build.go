@@ -2,7 +2,6 @@
 package internal
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 var (
 	luauDirectiveRe = regexp.MustCompile(`^--@load:(\S*)\s*$`)
 	tsDirectiveRe   = regexp.MustCompile(`^//\s*@load:(\S*)\s*$`)
+	luauBlockOpenRe = regexp.MustCompile(`^--\[(=*)\[`)
 )
 
 const directiveScanLimit = 4096
@@ -29,10 +29,113 @@ var validRealms = map[string]string{
 	"shared":  "Shared",
 }
 
+// managedKeys are the only top-level fields feago writes. Everything else in
+// the project file (globIgnorePaths, servePlaceIds, servePort, ...) is carried
+// through verbatim, in its original position.
+var managedKeys = []string{"name", "tree", "emitLegacyScripts"}
+
 type RojoProjectFile struct {
 	Name              string         `json:"name"`
 	Tree              map[string]any `json:"tree"`
 	EmitLegacyScripts *bool          `json:"emitLegacyScripts,omitempty"`
+
+	// rest holds untouched top-level keys; order is the key order the file was
+	// read in, so a rewrite does not shuffle it.
+	rest  map[string]json.RawMessage
+	order []string
+}
+
+func (p *RojoProjectFile) marshal() ([]byte, error) {
+	values := map[string]json.RawMessage{}
+	for k, v := range p.rest {
+		// verbatim: reformatting a setting feago does not own is churn
+		values[k] = v
+	}
+
+	name, err := json.Marshal(p.Name)
+	if err != nil {
+		return nil, err
+	}
+	values["name"] = name
+
+	tree, err := json.MarshalIndent(p.Tree, "  ", "  ")
+	if err != nil {
+		return nil, err
+	}
+	values["tree"] = tree
+
+	if p.EmitLegacyScripts != nil {
+		emit, err := json.Marshal(*p.EmitLegacyScripts)
+		if err != nil {
+			return nil, err
+		}
+		values["emitLegacyScripts"] = emit
+	} else {
+		delete(values, "emitLegacyScripts")
+	}
+
+	keys := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, k := range p.order {
+		if _, ok := values[k]; ok && !seen[k] {
+			keys = append(keys, k)
+			seen[k] = true
+		}
+	}
+	// keys the file did not have yet land in feago's canonical order
+	for _, k := range managedKeys {
+		if _, ok := values[k]; ok && !seen[k] {
+			keys = append(keys, k)
+			seen[k] = true
+		}
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("{\n")
+	for i, k := range keys {
+		key, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&buf, "  %s: %s", key, values[k])
+		if i < len(keys)-1 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('\n')
+	}
+	buf.WriteString("}\n")
+	return buf.Bytes(), nil
+}
+
+// records the top-level key order of a project file.
+func topLevelKeyOrder(raw []byte) ([]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, nil
+	}
+
+	var order []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, fmt.Errorf("unexpected token %v in project file", tok)
+		}
+		order = append(order, key)
+
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
 }
 
 type serviceTarget struct {
@@ -272,6 +375,24 @@ func loadProject(projectPath, name, wd string) (*RojoProjectFile, []byte, error)
 	if err := json.Unmarshal(raw, project); err != nil {
 		return nil, nil, err
 	}
+
+	// keep every top-level key feago does not manage, so settings like
+	// globIgnorePaths and servePlaceIds survive a rewrite
+	all := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return nil, nil, err
+	}
+	for _, k := range managedKeys {
+		delete(all, k)
+	}
+	project.rest = all
+
+	order, err := topLevelKeyOrder(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	project.order = order
+
 	return project, raw, nil
 }
 
@@ -447,8 +568,9 @@ func warnDirective(path, value, hint string) {
 }
 
 // reads up to directiveScanLimit bytes from path and looks for a load directive
-// as the first non-blank line: `--@load:<realm>` in Luau, `// @load:<realm>` in
-// TypeScript. Returns "" if absent or invalid.
+// before any code: `--@load:<realm>` in Luau, `// @load:<realm>` in TypeScript.
+// Comments ahead of it are skipped, block comments included, so a license
+// header does not hide the directive. Returns "" if absent or invalid.
 func scanDirective(path string, isTS bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -456,31 +578,69 @@ func scanDirective(path string, isTS bool) (string, error) {
 	}
 	defer f.Close()
 
-	re, comment := luauDirectiveRe, "--"
-	if isTS {
-		re, comment = tsDirectiveRe, "//"
+	data, err := io.ReadAll(io.LimitReader(f, directiveScanLimit))
+	if err != nil {
+		return "", err
 	}
 
-	reader := bufio.NewReader(io.LimitReader(f, directiveScanLimit))
-	for {
-		line, err := reader.ReadString('\n')
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			if m := re.FindStringSubmatch(trimmed); m != nil {
+	re, lineComment := luauDirectiveRe, "--"
+	if isTS {
+		re, lineComment = tsDirectiveRe, "//"
+	}
+
+	rest := string(data)
+	closer := "" // set while inside a block comment
+
+	for rest != "" {
+		var chunk string
+		chunk, rest, _ = strings.Cut(rest, "\n")
+
+		for {
+			chunk = strings.TrimSpace(chunk)
+
+			if closer != "" {
+				i := strings.Index(chunk, closer)
+				if i < 0 {
+					break // block comment continues on the next line
+				}
+				chunk = chunk[i+len(closer):]
+				closer = ""
+				continue
+			}
+
+			if chunk == "" {
+				break
+			}
+			if m := re.FindStringSubmatch(chunk); m != nil {
 				return m[1], nil
 			}
-			// stop at first non-blank line if not recognized
-			if !strings.HasPrefix(trimmed, comment) {
-				return "", nil
+			if n, end := blockCommentOpen(chunk, isTS); n > 0 {
+				chunk, closer = chunk[n:], end
+				continue
 			}
-		}
-		if err == io.EOF {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
+			if strings.HasPrefix(chunk, lineComment) {
+				break // ordinary comment line, keep looking
+			}
+			return "", nil // real code before any directive
 		}
 	}
+	return "", nil
+}
+
+// blockCommentOpen returns the length of a block-comment opener at the start of
+// s and the delimiter that closes it, or 0 when s does not open one. Luau long
+// brackets of any level are handled: --[[ ]], --[==[ ]==].
+func blockCommentOpen(s string, isTS bool) (int, string) {
+	if isTS {
+		if strings.HasPrefix(s, "/*") {
+			return 2, "*/"
+		}
+		return 0, ""
+	}
+	if m := luauBlockOpenRe.FindStringSubmatch(s); m != nil {
+		return len(m[0]), "]" + m[1] + "]"
+	}
+	return 0, ""
 }
 
 // walks from root down to dir, returning realm from
@@ -679,11 +839,10 @@ func folder(parent map[string]any, key, className string) map[string]any {
 }
 
 func writeIfChanged(projectPath string, project *RojoProjectFile, original []byte) (bool, error) {
-	data, err := json.MarshalIndent(project, "", "  ")
+	data, err := project.marshal()
 	if err != nil {
 		return false, err
 	}
-	data = append(data, '\n')
 
 	if bytes.Equal(data, original) {
 		return false, nil

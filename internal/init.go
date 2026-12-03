@@ -3,7 +3,6 @@ package internal
 
 import (
 	"embed"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -93,20 +92,16 @@ func InitCommand(flags map[string]string, values []string) error {
 
 	if projectCreated {
 		projectPath := filepath.Join(absTarget, "default.project.json")
-		raw, err := os.ReadFile(projectPath)
+		pf, _, err := loadProject(projectPath, "default.project.json", absTarget)
 		if err != nil {
-			return err
-		}
-		var pf RojoProjectFile
-		if err := json.Unmarshal(raw, &pf); err != nil {
 			return err
 		}
 		pf.Name = filepath.Base(absTarget)
-		out, err := json.MarshalIndent(pf, "", "  ")
+		out, err := pf.marshal()
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(projectPath, append(out, '\n'), 0644); err != nil {
+		if err := os.WriteFile(projectPath, out, 0644); err != nil {
 			return err
 		}
 	}

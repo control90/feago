@@ -68,6 +68,18 @@ Realms map to services:
 > [!NOTE]
 > These destinations are hardcoded for now. Making them configurable per project is planned.
 
+feago only rewrites `name`, `tree` and `emitLegacyScripts`, and inside the tree only the four destinations above. Every other project setting — `servePlaceIds`, `globIgnorePaths`, `servePort`, anything else — is carried through byte for byte, in place. Services you place yourself, like `Workspace`, are left alone too.
+
+A directive is found through any comments ahead of it, block comments included, so a license header does not change a file's realm:
+
+```lua
+--[[
+	Copyright (c) 2026
+]]
+
+--@load:server
+```
+
 ### The `.feago` folder config
 
 Drop a `.feago` file into a folder to set the default realm for every source file under it. Per-file suffixes and directives still win.
