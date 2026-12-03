@@ -33,23 +33,31 @@ func InitCommand(flags map[string]string, values []string) error {
 	projectCreated := false
 	created := 0
 
+	// --ts scaffolds a roblox-ts project: tsconfig, package.json, .ts sources
+	templateRoot := "templates/luau"
+	flavor := "Luau"
+	if flags["ts"] == "true" {
+		templateRoot = "templates/ts"
+		flavor = "roblox-ts"
+	}
+
 	name := filepath.Base(absTarget)
 	displayTarget := targetDir
 	if displayTarget == "." {
 		displayTarget = name
 	}
-	fmt.Fprintf(os.Stdout, "%s %s %s\n", BoldYellow("feago"), Yellow(Version), Dim(SymDot+" Initializing project"))
+	fmt.Fprintf(os.Stdout, "%s %s %s\n", BoldYellow("feago"), Yellow(Version), Dim(fmt.Sprintf("%s Initializing %s project", SymDot, flavor)))
 	fmt.Fprintf(os.Stdout, "%s %s\n", Blue(SymInfo), displayTarget)
 
-	err = fs.WalkDir(templatesFS, "templates", func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(templatesFS, templateRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p == "templates" {
+		if p == templateRoot {
 			return nil
 		}
 
-		rel := strings.TrimPrefix(p, "templates/")
+		rel := strings.TrimPrefix(p, templateRoot+"/")
 		dst := filepath.Join(absTarget, filepath.FromSlash(rel))
 
 		if d.IsDir() {
@@ -103,7 +111,20 @@ func InitCommand(flags map[string]string, values []string) error {
 		}
 	}
 
-	res, err := Build(absTarget, "src", "default.project.json", true)
+	if flags["ts"] == "true" {
+		if err := setPackageName(filepath.Join(absTarget, "package.json"), name); err != nil {
+			return err
+		}
+	}
+
+	opts, err := buildOptionsFrom(absTarget, flags, nil)
+	if err != nil {
+		return err
+	}
+	opts.ProjectFile = "default.project.json"
+	opts.Quiet = true
+
+	res, err := Build(*opts)
 	if err != nil {
 		return err
 	}
@@ -114,7 +135,45 @@ func InitCommand(flags map[string]string, values []string) error {
 	}
 	count := Dim(fmt.Sprintf("%s %d files %s %d %s", SymDot, created, SymDot, len(res.Features), featuresLabel))
 	fmt.Fprintf(os.Stdout, "%s %s\n\n", Green(SymOK+" Initialized"), count)
+	if flags["ts"] == "true" {
+		fmt.Fprintf(os.Stdout, "%s\n", Dim("■ Run `npm install` to install roblox-ts"))
+		fmt.Fprintf(os.Stdout, "%s\n", Dim("■ Run `feago build && rbxtsc` for a one-off build"))
+		fmt.Fprintf(os.Stdout, "%s\n", Dim("■ Run `feago watch` and `rbxtsc -w` side by side for live sync"))
+		return nil
+	}
 	fmt.Fprintf(os.Stdout, "%s\n", Dim("■ Run `feago build` to regenerate"))
 	fmt.Fprintf(os.Stdout, "%s\n", Dim("■ Run `feago watch` for live sync"))
 	return nil
+}
+
+// npm names are lowercase and URL-safe, so the folder name gets slugged.
+func setPackageName(path, name string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	slug := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			return r
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		default:
+			return '-'
+		}
+	}, name)
+	slug = strings.Trim(slug, "-._")
+	if slug == "" {
+		return nil
+	}
+
+	// textual swap keeps the template's key order and formatting intact
+	updated := strings.Replace(string(raw), `"name": "game"`, fmt.Sprintf(`"name": %q`, slug), 1)
+	if updated == string(raw) {
+		return nil
+	}
+	return os.WriteFile(path, []byte(updated), 0644)
 }

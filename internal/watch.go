@@ -43,15 +43,13 @@ func WatchCommand(flags map[string]string, values []string) error {
 		return err
 	}
 
-	rojoProjectFile := "default.project.json"
-	if project, ok := flags["project"]; ok {
-		rojoProjectFile = project
+	opts, err := buildOptionsFrom(wd, flags, values)
+	if err != nil {
+		return err
 	}
-
-	sourceDir := "src"
-	if len(values) > 0 {
-		sourceDir = values[0]
-	}
+	opts.Quiet = true
+	sourceDir := opts.SourceDir
+	rojoProjectFile := opts.ProjectFile
 
 	projectPath := filepath.Join(wd, rojoProjectFile)
 	sourcePath := resolveSourceDir(sourceDir, wd, filepath.Dir(projectPath))
@@ -64,9 +62,13 @@ func WatchCommand(flags map[string]string, values []string) error {
 
 	header := func() {
 		fmt.Fprint(os.Stdout, "\033[H\033[2J\033[3J")
+		mode := ""
+		if opts.TS != nil {
+			mode = fmt.Sprintf("roblox-ts %s %s %s ", SymInfo, tsOutLabel(opts.TS, wd), SymDot)
+		}
 		fmt.Fprintf(os.Stdout, "%s %s %s\n",
 			BoldYellow("feago"), Yellow(Version),
-			Dim(fmt.Sprintf("%s Watching %s %s %s %s Ctrl+C to stop", SymDot, sourceDir, SymInfo, rojoProjectFile, SymDot)),
+			Dim(fmt.Sprintf("%s Watching %s %s %s %s %sCtrl+C to stop", SymDot, sourceDir, SymInfo, rojoProjectFile, SymDot, mode)),
 		)
 	}
 
@@ -92,7 +94,7 @@ func WatchCommand(flags map[string]string, values []string) error {
 	}
 
 	runBuild := func() {
-		res, err := Build(wd, sourceDir, rojoProjectFile, true)
+		res, err := Build(*opts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s %v\n", BoldRed(SymErr+" Build"), err)
 			return
@@ -129,6 +131,9 @@ func WatchCommand(flags map[string]string, values []string) error {
 			return err
 		}
 		if info.IsDir() {
+			if opts.TS != nil && sameDir(path, opts.TS.OutDir) {
+				return filepath.SkipDir
+			}
 			return watcher.Add(path)
 		}
 		return nil
@@ -172,6 +177,9 @@ func WatchCommand(flags map[string]string, values []string) error {
 
 			if ev.Op&fsnotify.Create == fsnotify.Create {
 				if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
+					if opts.TS != nil && sameDir(ev.Name, opts.TS.OutDir) {
+						continue
+					}
 					if err := watcher.Add(ev.Name); err != nil {
 						fmt.Fprintf(os.Stderr, "%s watch add %v\n", BoldRed(SymErr), err)
 					}
@@ -181,7 +189,7 @@ func WatchCommand(flags map[string]string, values []string) error {
 			}
 
 			// todo: whos still on .lua files -.-
-			if strings.HasSuffix(ev.Name, ".luau") || strings.HasSuffix(ev.Name, ".feago") {
+			if isSourceFile(filepath.Base(ev.Name), opts.TS) || strings.HasSuffix(ev.Name, ".feago") {
 				schedule(ev.Name)
 			}
 		}

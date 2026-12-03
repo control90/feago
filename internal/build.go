@@ -15,7 +15,10 @@ import (
 	"strings"
 )
 
-var directiveRe = regexp.MustCompile(`^--@load:(\S*)\s*$`)
+var (
+	luauDirectiveRe = regexp.MustCompile(`^--@load:(\S*)\s*$`)
+	tsDirectiveRe   = regexp.MustCompile(`^//\s*@load:(\S*)\s*$`)
+)
 
 const directiveScanLimit = 4096
 
@@ -45,12 +48,25 @@ var serviceTargets = map[string]serviceTarget{
 }
 
 type sourceFile struct {
-	Realm    string
-	Feature  string
-	SubDirs  []string
-	Name     string
+	Realm   string
+	Feature string
+	SubDirs []string
+	Name    string
+	// FullPath is the file on disk under the source dir. EmitPath is what Rojo
+	// is pointed at: the same file in Luau projects, the rbxtsc output in
+	// roblox-ts projects.
 	FullPath string
+	EmitPath string
 	IsInit   bool
+}
+
+// emitPath is where Rojo should look; falls back to the source file for plain
+// Luau projects.
+func (f sourceFile) emitPath() string {
+	if f.EmitPath != "" {
+		return f.EmitPath
+	}
+	return f.FullPath
 }
 
 type BuildResult struct {
@@ -62,32 +78,82 @@ type BuildResult struct {
 
 var buildWarnings int
 
+// BuildOptions is everything a build needs; TS is nil for plain Luau projects.
+type BuildOptions struct {
+	WD          string
+	SourceDir   string
+	ProjectFile string
+	Quiet       bool
+	TS          *TSProject
+}
+
 func BuildCommand(flags map[string]string, values []string) error {
 	wd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 
-	rojoProjectFile := "default.project.json"
-	if project, ok := flags["project"]; ok {
-		rojoProjectFile = project
+	opts, err := buildOptionsFrom(wd, flags, values)
+	if err != nil {
+		return err
 	}
 
-	sourceDir := "src"
-	if len(values) > 0 {
-		sourceDir = values[0]
-	}
-
-	_, err = Build(wd, sourceDir, rojoProjectFile, false)
+	_, err = Build(*opts)
 	return err
 }
 
-func Build(wd, sourceDir, rojoProjectFile string, quiet bool) (*BuildResult, error) {
+// resolves the project file, roblox-ts mode and source dir from CLI input.
+// Shared by `build` and `watch` so both agree on what they are looking at.
+func buildOptionsFrom(wd string, flags map[string]string, values []string) (*BuildOptions, error) {
+	rojoProjectFile := "default.project.json"
+	if project, ok := flags["project"]; ok && project != "" && project != "true" {
+		rojoProjectFile = project
+	}
+
+	projectDir := filepath.Dir(filepath.Join(wd, rojoProjectFile))
+
+	ts, err := ResolveTSProject(projectDir, flags)
+	if err != nil {
+		return nil, err
+	}
+
+	sourceDir := ""
+	if len(values) > 0 {
+		sourceDir = values[0]
+	}
+	if sourceDir == "" {
+		if ts != nil {
+			// follow compilerOptions.rootDir rather than guessing src/
+			if rel, err := filepath.Rel(wd, ts.RootDir); err == nil && !strings.HasPrefix(rel, "..") {
+				sourceDir = rel
+			} else {
+				sourceDir = ts.RootDir
+			}
+		} else {
+			sourceDir = "src"
+		}
+	}
+
+	return &BuildOptions{
+		WD:          wd,
+		SourceDir:   sourceDir,
+		ProjectFile: rojoProjectFile,
+		TS:          ts,
+	}, nil
+}
+
+func Build(opts BuildOptions) (*BuildResult, error) {
+	wd, sourceDir, rojoProjectFile, quiet := opts.WD, opts.SourceDir, opts.ProjectFile, opts.Quiet
+
 	buildWarnings = 0
 	if !quiet {
+		mode := ""
+		if opts.TS != nil {
+			mode = fmt.Sprintf(" %s roblox-ts %s %s", SymDot, SymInfo, tsOutLabel(opts.TS, wd))
+		}
 		fmt.Fprintf(os.Stdout, "%s %s %s\n",
 			BoldYellow("feago"), Yellow(Version),
-			Dim(fmt.Sprintf("%s Building %s %s %s", SymDot, sourceDir, SymInfo, rojoProjectFile)),
+			Dim(fmt.Sprintf("%s Building %s %s %s%s", SymDot, sourceDir, SymInfo, rojoProjectFile, mode)),
 		)
 	}
 	projectPath := filepath.Join(wd, rojoProjectFile)
@@ -99,9 +165,16 @@ func Build(wd, sourceDir, rojoProjectFile string, quiet bool) (*BuildResult, err
 		return nil, err
 	}
 
-	files, err := collectSourceFiles(sourcePath, sourceDir, projectDir)
+	files, err := collectSourceFiles(sourcePath, sourceDir, projectDir, opts.TS)
 	if err != nil {
 		return nil, err
+	}
+
+	if opts.TS != nil && !quiet {
+		if info, err := os.Stat(opts.TS.OutDir); err != nil || !info.IsDir() {
+			fmt.Fprintf(os.Stdout, "  %s %s\n", Blue(SymInfo),
+				Dim(fmt.Sprintf("%s does not exist yet %s run `rbxtsc` before `rojo serve`", tsOutLabel(opts.TS, wd), SymDot)))
+		}
 	}
 
 	emitLegacy := false
@@ -154,6 +227,13 @@ func Build(wd, sourceDir, rojoProjectFile string, quiet bool) (*BuildResult, err
 	return res, nil
 }
 
+func tsOutLabel(ts *TSProject, wd string) string {
+	if rel, err := filepath.Rel(wd, ts.OutDir); err == nil && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.ToSlash(ts.OutDir)
+}
+
 func formatFeatures(features []string) string {
 	parts := make([]string, len(features))
 	for i, f := range features {
@@ -195,7 +275,7 @@ func loadProject(projectPath, name, wd string) (*RojoProjectFile, []byte, error)
 	return project, raw, nil
 }
 
-func collectSourceFiles(sourcePath, sourceDir, projectDir string) ([]sourceFile, error) {
+func collectSourceFiles(sourcePath, sourceDir, projectDir string, ts *TSProject) ([]sourceFile, error) {
 	entries, err := os.ReadDir(sourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -215,15 +295,22 @@ func collectSourceFiles(sourcePath, sourceDir, projectDir string) ([]sourceFile,
 		featurePath := filepath.Join(sourcePath, feature)
 
 		err := filepath.WalkDir(featurePath, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
 				return err
+			}
+			if d.IsDir() {
+				// an outDir nested inside the source tree is compiler output, not source
+				if ts != nil && sameDir(path, ts.OutDir) {
+					return fs.SkipDir
+				}
+				return nil
 			}
 
 			base := filepath.Base(path)
 			if base == ".feago" {
 				return nil
 			}
-			if !strings.HasSuffix(base, ".luau") {
+			if !isSourceFile(base, ts) {
 				return nil
 			}
 
@@ -238,12 +325,21 @@ func collectSourceFiles(sourcePath, sourceDir, projectDir string) ([]sourceFile,
 			}
 
 			name := stripScriptSuffix(base)
+			emitPath := path
+			if ts != nil {
+				emitPath = ts.EmitPath(path)
+				// index.ts emits init.luau, so it owns its folder like init.luau does
+				if isCompilableTS(base) && name == "index" {
+					name = "init"
+				}
+			}
 			files = append(files, sourceFile{
 				Realm:    realm,
 				Feature:  feature,
 				SubDirs:  subDirs,
 				Name:     name,
 				FullPath: path,
+				EmitPath: emitPath,
 				IsInit:   name == "init",
 			})
 			return nil
@@ -255,19 +351,60 @@ func collectSourceFiles(sourcePath, sourceDir, projectDir string) ([]sourceFile,
 	return files, nil
 }
 
+// isSourceFile reports whether feago should place this file in the Rojo tree.
+// In roblox-ts projects that also covers .ts/.tsx, plus the .luau files rbxtsc
+// copies into outDir untouched.
+func isSourceFile(base string, ts *TSProject) bool {
+	if strings.HasSuffix(base, luauExt) {
+		return true
+	}
+	if ts == nil {
+		return false
+	}
+	return isCompilableTS(base)
+}
+
+func isTSFile(base string) bool {
+	return strings.HasSuffix(base, tsExt) || strings.HasSuffix(base, tsxExt)
+}
+
+func sameDir(a, b string) bool {
+	if b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// scriptSubExt returns the Rojo script-type sub-extension of a filename
+// (`.server`, `.client`) or "" for a plain module, whatever the language
+// extension is: Combat.server.luau and Combat.server.ts both yield ".server".
+func scriptSubExt(base string) string {
+	parts := strings.Split(base, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	switch parts[len(parts)-2] {
+	case "server":
+		return ".server"
+	case "client":
+		return ".client"
+	}
+	return ""
+}
+
 func classify(path, filename, folderRealm string) (string, error) {
-	directive, err := scanDirective(path)
+	directive, err := scanDirective(path, isTSFile(filename))
 	if err != nil {
 		return "", err
 	}
 
-	switch {
-	case strings.HasSuffix(filename, ".server.luau"):
+	switch scriptSubExt(filename) {
+	case ".server":
 		if directive != "" && directive != "server" {
 			warnDirective(path, directive, "Filename suffix `.server` takes precedence")
 		}
 		return "Server", nil
-	case strings.HasSuffix(filename, ".client.luau"):
+	case ".client":
 		if directive == "preload" {
 			return "Preload", nil
 		}
@@ -301,29 +438,39 @@ func warnDirective(path, value, hint string) {
 			display = rel
 		}
 	}
-	fmt.Fprintf(os.Stderr, "%s Unknown directive `--@load:%s` in %s\n  %s\n",
-		Yellow(SymWarn+" Warn"), label, display, Dim(SymDot+" "+hint))
+	marker := "--@load:"
+	if isTSFile(path) {
+		marker = "// @load:"
+	}
+	fmt.Fprintf(os.Stderr, "%s Unknown directive `%s%s` in %s\n  %s\n",
+		Yellow(SymWarn+" Warn"), marker, label, display, Dim(SymDot+" "+hint))
 }
 
-// reads up to directiveScanLimit bytes from path and looks for
-// `--@load:<realm>` as the first non-blank line. Returns "" if absent or invalid.
-func scanDirective(path string) (string, error) {
+// reads up to directiveScanLimit bytes from path and looks for a load directive
+// as the first non-blank line: `--@load:<realm>` in Luau, `// @load:<realm>` in
+// TypeScript. Returns "" if absent or invalid.
+func scanDirective(path string, isTS bool) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 
+	re, comment := luauDirectiveRe, "--"
+	if isTS {
+		re, comment = tsDirectiveRe, "//"
+	}
+
 	reader := bufio.NewReader(io.LimitReader(f, directiveScanLimit))
 	for {
 		line, err := reader.ReadString('\n')
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" {
-			if m := directiveRe.FindStringSubmatch(trimmed); m != nil {
+			if m := re.FindStringSubmatch(trimmed); m != nil {
 				return m[1], nil
 			}
 			// stop at first non-blank line if not recognized
-			if !strings.HasPrefix(trimmed, "--") {
+			if !strings.HasPrefix(trimmed, comment) {
 				return "", nil
 			}
 		}
@@ -451,9 +598,9 @@ func populateTree(tree map[string]any, files []sourceFile, projectDir, sourcePat
 			current = folder(current, part, "Folder")
 		}
 
-		relPath, err := filepath.Rel(projectDir, f.FullPath)
+		relPath, err := filepath.Rel(projectDir, f.emitPath())
 		if err != nil {
-			relPath = f.FullPath
+			relPath = f.emitPath()
 		}
 		current[f.Name] = map[string]any{"$path": filepath.ToSlash(relPath)}
 	}
@@ -509,7 +656,7 @@ func handleInitFile(tree map[string]any, f sourceFile, projectDir string) {
 		node = folder(node, part, "Folder")
 	}
 
-	dir := filepath.Dir(f.FullPath)
+	dir := filepath.Dir(f.emitPath())
 	relDir, err := filepath.Rel(projectDir, dir)
 	if err != nil {
 		relDir = dir

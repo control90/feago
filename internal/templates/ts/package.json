@@ -1,0 +1,16 @@
+{
+  "name": "game",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "feago build && rbxtsc",
+    "watch": "feago watch",
+    "watch:ts": "rbxtsc -w"
+  },
+  "devDependencies": {
+    "@rbxts/compiler-types": "^3.0.0-types.0",
+    "@rbxts/types": "^1.0.896",
+    "roblox-ts": "^3.0.0",
+    "typescript": "^5.9.3"
+  }
+}
