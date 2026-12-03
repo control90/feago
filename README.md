@@ -4,10 +4,10 @@
 
 **Feature-first Rojo project generator for Roblox.**
 
-![GitHub License](https://img.shields.io/github/license/afrxo/feago?style=flat-square)
-![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/afrxo/feago/ci.yml?style=flat-square)
-![Latest Release](https://img.shields.io/github/v/release/afrxo/feago?style=flat-square)
-![Go Version](https://img.shields.io/github/go-mod/go-version/afrxo/feago?style=flat-square)
+![GitHub License](https://img.shields.io/github/license/control90/feago?style=flat-square)
+![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/control90/feago/ci.yml?style=flat-square)
+![Latest Release](https://img.shields.io/github/v/release/control90/feago?style=flat-square)
+![Go Version](https://img.shields.io/github/go-mod/go-version/control90/feago?style=flat-square)
 
 </div>
 
@@ -22,14 +22,14 @@ feago lets you keep everything for a feature in its own folder, mixed realms and
 ## Quickstart
 
 ```sh
-rokit add afrxo/feago
+rokit add control90/feago
 feago init && feago watch
 ```
 
 roblox-ts:
 
 ```sh
-rokit add afrxo/feago
+rokit add control90/feago
 feago init --ts && npm install
 feago watch        # and `rbxtsc -w` in another shell
 ```
@@ -39,16 +39,10 @@ feago watch        # and `rbxtsc -w` in another shell
 **Rokit** (per-project, recommended):
 
 ```sh
-rokit add afrxo/feago
+rokit add control90/feago
 ```
 
-**Homebrew** (macOS, global):
-
-```sh
-brew install --cask afrxo/tap/feago
-```
-
-**Prebuilt binary:** [releases page](https://github.com/afrxo/feago/releases).
+**Prebuilt binary:** [releases page](https://github.com/control90/feago/releases).
 
 ## How realm gets decided
 
@@ -141,7 +135,7 @@ Run `feago help <command>` for full usage.
 
 ## Contributing
 
-Open an [issue](https://github.com/afrxo/feago/issues) for bugs, ideas, or design discussion before a PR.
+Open an [issue](https://github.com/control90/feago/issues) for bugs, ideas, or design discussion before a PR.
 
 Build locally with `go build ./cmd/feago`. There are no tests yet, so if you want to add some, even better.
 
